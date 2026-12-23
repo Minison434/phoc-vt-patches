@@ -1,0 +1,272 @@
+Subject: [phoc + wlroots] keep outputs alive across a VT switch
+
+Problem:
+  Every VT switch removed the output. Wayland clients lost the monitor, getting
+  the desktop back took about 8 seconds, and the Phosh shell crashed if video
+  was started again about 4 seconds after returning.
+
+Cause:
+  handle_session_active() in wlroots backend/drm/backend.c calls
+  wlr_output_destroy() for every connected output when the session is paused.
+
+Change (wlroots, DRM backend):
+  - on pause keep the outputs and only set frame_pending, so that nothing keeps
+    scheduling frames without DRM master;
+  - on resume rescan the connectors, then restore each output with a modeset
+    (restore_drm_connectors()); if that fails, destroy and rescan as before;
+  - during that modeset detach the planes another DRM master left on the CRTC
+    (all except primary and cursor) and reset the primary plane rotation to 0.
+    This is done in the atomic code path only.
+Change (phoc, src/output.c):
+  - damage the whole output when the session becomes active again.
+
+Note:
+  on its own this patch is not enough with logind: the first restore commit can
+  arrive before DRM master is granted. Apply 0003 as well.
+
+Tested:
+  GT-P5110 (OMAP4430), omapdrm, embedded wlroots 0.19.2, armv7. With 0001 and
+  0002 only, return took 0.7 s, but the third quick entry into video failed
+  (see 0003).
+
+Upstream: not submitted.
+
+License: mixed, by file.
+  src/output.c                     GPL-3.0-or-later
+  subprojects/wlroots-0.19.x/*     MIT
+SPDX-License-Identifier: GPL-3.0-or-later AND MIT
+Copyright 2026 Minison434 (changes only).
+
+diff --git a/src/output.c b/src/output.c
+index 4015514..ff2dc48 100644
+--- a/src/output.c
++++ b/src/output.c
+@@ -8,6 +8,7 @@
+ #include <stdlib.h>
+ #include <time.h>
+ #include <wlr/backend/drm.h>
++#include <wlr/backend/session.h>
+ #include <wlr/config.h>
+ #include <wlr/render/swapchain.h>
+ #include <wlr/types/wlr_compositor.h>
+@@ -68,6 +69,7 @@ typedef struct _PhocOutputPrivate {
+   struct wl_listener    damage;
+   struct wl_listener    frame;
+   struct wl_listener    needs_frame;
++  struct wl_listener    session_active;
+   struct wl_listener    request_state;
+ 
+   PhocOutputScaleFilter scale_filter;
+@@ -302,6 +304,7 @@ phoc_output_init (PhocOutput *self)
+   wl_list_init (&priv->damage.link);
+   wl_list_init (&priv->frame.link);
+   wl_list_init (&priv->needs_frame.link);
++  wl_list_init (&priv->session_active.link);
+   wl_list_init (&priv->request_state.link);
+   wl_list_init (&self->commit.link);
+   wl_list_init (&self->output_destroy.link);
+@@ -360,6 +363,7 @@ phoc_output_handle_destroy (struct wl_listener *listener, void *data)
+   wl_list_remove (&priv->damage.link);
+   wl_list_remove (&priv->frame.link);
+   wl_list_remove (&priv->needs_frame.link);
++  wl_list_remove (&priv->session_active.link);
+   wl_list_remove (&self->commit.link);
+   wl_list_remove (&self->output_destroy.link);
+ 
+@@ -706,6 +710,18 @@ phoc_output_handle_needs_frame (struct wl_listener *listener, void *user_data)
+ }
+ 
+ 
++static void
++phoc_output_handle_session_active (struct wl_listener *listener, void *user_data)
++{
++  PhocOutputPrivate *priv = wl_container_of (listener, priv, session_active);
++  PhocOutput *self = PHOC_OUTPUT_SELF (priv);
++  struct wlr_session *session = phoc_server_get_session (phoc_server_get_default ());
++
++  if (session && session->active)
++    phoc_output_damage_whole (self);
++}
++
++
+ static void
+ update_output_scale_iterator (PhocOutput         *self,
+                               struct wlr_surface *wlr_surface,
+@@ -1028,6 +1044,12 @@ phoc_output_initable_init (GInitable    *initable,
+   priv->needs_frame.notify = phoc_output_handle_needs_frame;
+   wl_signal_add (&self->wlr_output->events.needs_frame, &priv->needs_frame);
+ 
++  struct wlr_session *session = phoc_server_get_session (phoc_server_get_default ());
++  if (session) {
++    priv->session_active.notify = phoc_output_handle_session_active;
++    wl_signal_add (&session->events.active, &priv->session_active);
++  }
++
+   priv->request_state.notify = handle_request_state;
+   wl_signal_add (&self->wlr_output->events.request_state, &priv->request_state);
+ 
+diff --git a/subprojects/wlroots-0.19.x/backend/drm/atomic.c b/subprojects/wlroots-0.19.x/backend/drm/atomic.c
+index 037c3c2..f0a802f 100644
+--- a/subprojects/wlroots-0.19.x/backend/drm/atomic.c
++++ b/subprojects/wlroots-0.19.x/backend/drm/atomic.c
+@@ -409,6 +409,49 @@ static void set_crtc_out_fence_ptr(struct atomic *atom, struct wlr_drm_crtc *crt
+ 	atomic_add(atom, crtc->id, crtc->props.out_fence_ptr, (uintptr_t)fd_ptr);
+ }
+ 
++static void reset_foreign_plane_state(struct atomic *atom,
++		struct wlr_drm_connector *conn) {
++	struct wlr_drm_backend *drm = conn->backend;
++	struct wlr_drm_crtc *crtc = conn->crtc;
++
++	drmModePlaneRes *plane_res = drmModeGetPlaneResources(drm->fd);
++	if (plane_res == NULL) {
++		wlr_log_errno(WLR_ERROR, "drmModeGetPlaneResources failed");
++		return;
++	}
++
++	for (uint32_t i = 0; i < plane_res->count_planes; i++) {
++		uint32_t id = plane_res->planes[i];
++		if (id == crtc->primary->id ||
++				(crtc->cursor != NULL && id == crtc->cursor->id)) {
++			continue;
++		}
++
++		drmModePlane *plane = drmModeGetPlane(drm->fd, id);
++		if (plane == NULL) {
++			wlr_log_errno(WLR_ERROR, "drmModeGetPlane failed");
++			continue;
++		}
++
++		if (plane->crtc_id == crtc->id) {
++			struct wlr_drm_plane_props props;
++			if (get_drm_plane_props(drm->fd, id, &props)) {
++				atomic_add(atom, id, props.fb_id, 0);
++				atomic_add(atom, id, props.crtc_id, 0);
++			}
++		}
++
++		drmModeFreePlane(plane);
++	}
++
++	drmModeFreePlaneResources(plane_res);
++
++	if (crtc->primary->props.rotation != 0) {
++		atomic_add(atom, crtc->primary->id,
++			crtc->primary->props.rotation, DRM_MODE_ROTATE_0);
++	}
++}
++
+ static void atomic_connector_add(struct atomic *atom,
+ 		struct wlr_drm_connector_state *state, bool modeset) {
+ 	struct wlr_drm_connector *conn = state->connector;
+@@ -430,6 +473,9 @@ static void atomic_connector_add(struct atomic *atom,
+ 	}
+ 	atomic_add(atom, crtc->id, crtc->props.mode_id, state->mode_id);
+ 	atomic_add(atom, crtc->id, crtc->props.active, active);
++	if (conn->restore_planes) {
++		reset_foreign_plane_state(atom, conn);
++	}
+ 	if (active) {
+ 		if (crtc->props.gamma_lut != 0) {
+ 			atomic_add(atom, crtc->id, crtc->props.gamma_lut, state->gamma_lut);
+diff --git a/subprojects/wlroots-0.19.x/backend/drm/backend.c b/subprojects/wlroots-0.19.x/backend/drm/backend.c
+index 5a545b1..c975814 100644
+--- a/subprojects/wlroots-0.19.x/backend/drm/backend.c
++++ b/subprojects/wlroots-0.19.x/backend/drm/backend.c
+@@ -112,18 +112,19 @@ static void handle_session_active(struct wl_listener *listener, void *data) {
+ 	wlr_log(WLR_INFO, "DRM FD %s", session->active ? "resumed" : "paused");
+ 
+ 	if (!session->active) {
+-		// Disconnect any active connectors so that the client will modeset and
+-		// rerender when the session is activated again.
++		// Keep the outputs alive. Mark them as pending so that schedule_frame
++		// doesn't keep looping while we don't have DRM master.
+ 		struct wlr_drm_connector *conn;
+ 		wl_list_for_each(conn, &drm->connectors, link) {
+ 			if (conn->status == DRM_MODE_CONNECTED) {
+-				wlr_output_destroy(&conn->output);
++				conn->output.frame_pending = true;
+ 			}
+ 		}
+ 		return;
+ 	}
+ 
+ 	scan_drm_connectors(drm, NULL);
++	restore_drm_connectors(drm);
+ }
+ 
+ static void handle_dev_change(struct wl_listener *listener, void *data) {
+diff --git a/subprojects/wlroots-0.19.x/backend/drm/drm.c b/subprojects/wlroots-0.19.x/backend/drm/drm.c
+index e9e4c6d..a03c899 100644
+--- a/subprojects/wlroots-0.19.x/backend/drm/drm.c
++++ b/subprojects/wlroots-0.19.x/backend/drm/drm.c
+@@ -1858,6 +1858,47 @@ void scan_drm_connectors(struct wlr_drm_backend *drm,
+ 	}
+ }
+ 
++void restore_drm_connectors(struct wlr_drm_backend *drm) {
++	bool failed = false;
++
++	struct wlr_drm_connector *conn;
++	wl_list_for_each(conn, &drm->connectors, link) {
++		if (conn->status != DRM_MODE_CONNECTED || conn->lease != NULL) {
++			continue;
++		}
++
++		struct wlr_output *output = &conn->output;
++		bool enabled = output->enabled;
++
++		output->frame_pending = false;
++
++		struct wlr_output_state state;
++		wlr_output_state_init(&state);
++		wlr_output_state_set_enabled(&state, enabled);
++		state.allow_reconfiguration = true;
++
++		conn->restore_planes = true;
++		bool ok = drm_connector_commit_state(conn, &state, false);
++		conn->restore_planes = false;
++
++		wlr_output_state_finish(&state);
++
++		if (ok) {
++			output->frame_pending = enabled;
++			continue;
++		}
++
++		wlr_drm_conn_log(conn, WLR_ERROR,
++			"Failed to restore output after session resume, recreating it");
++		wlr_output_destroy(output);
++		failed = true;
++	}
++
++	if (failed) {
++		scan_drm_connectors(drm, NULL);
++	}
++}
++
+ void scan_drm_leases(struct wlr_drm_backend *drm) {
+ 	drmModeLesseeListRes *list = drmModeListLessees(drm->fd);
+ 	if (list == NULL) {
+diff --git a/subprojects/wlroots-0.19.x/include/backend/drm/drm.h b/subprojects/wlroots-0.19.x/include/backend/drm/drm.h
+index 9409b7b..5599822 100644
+--- a/subprojects/wlroots-0.19.x/include/backend/drm/drm.h
++++ b/subprojects/wlroots-0.19.x/include/backend/drm/drm.h
+@@ -213,6 +213,9 @@ struct wlr_drm_connector {
+ 	struct wlr_drm_page_flip *pending_page_flip;
+ 
+ 	int32_t refresh;
++
++	/* Set while restoring the output after a session resume */
++	bool restore_planes;
+ };
+ 
+ struct wlr_drm_backend *get_drm_backend_from_backend(
+@@ -222,6 +225,7 @@ bool init_drm_resources(struct wlr_drm_backend *drm);
+ void finish_drm_resources(struct wlr_drm_backend *drm);
+ void scan_drm_connectors(struct wlr_drm_backend *state,
+ 	struct wlr_device_hotplug_event *event);
++void restore_drm_connectors(struct wlr_drm_backend *drm);
+ void scan_drm_leases(struct wlr_drm_backend *drm);
+ bool commit_drm_device(struct wlr_drm_backend *drm,
+ 	const struct wlr_backend_output_state *states, size_t states_len, bool test_only);

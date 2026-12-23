@@ -1,0 +1,357 @@
+Subject: [phoc + wlroots] retry output restore on EACCES, fix output shield finalize
+
+Problem 1:
+  With 0002, returning to the desktop sometimes still destroyed the output:
+    connector LVDS-1: Atomic commit failed: Permission denied
+    connector LVDS-1: Failed to restore output after session resume, recreating it
+Cause:
+  the session is reported active before DRM master is actually granted, so the
+  first commit fails with EACCES. In the same log a commit 28 ms later already
+  went through.
+Change (wlroots):
+  if the restore commit fails with EACCES or EPERM, retry from an event loop
+  timer every 15 ms for up to 3000 ms. Other commits and frame events on that
+  connector are held back meanwhile. Any other error, or the timeout, falls back
+  to destroying and rescanning the output. A new session pause or backend
+  destruction cancels the retry. The errno is recorded in atomic.c only, so
+  there is no retry with the legacy or libliftoff interfaces.
+
+Problem 2:
+  seconds after the output was destroyed phoc aborted:
+    phoc-bling:ERROR:../src/bling.c:83:phoc_bling_unmap: assertion failed: (PHOC_IS_BLING (self))
+Cause (from reading the code, no stack trace was kept):
+  phoc_output_shield_finalize() cleared color_rect before disposing of a running
+  animation; disposing emits "done", which calls stop_render(), which unmaps
+  color_rect.
+Change (phoc, src/output-shield.c):
+  dispose of the animation first.
+
+Tested:
+  GT-P5110 (OMAP4430), omapdrm, embedded wlroots 0.19.2, armv7, all three
+  patches: 10 chvt switches and 12 video launches, no failures, restore within
+  218 ms, at most 2 attempts. The output was not destroyed in those runs, so the
+  output shield fix was not exercised on the device afterwards.
+  The retry block has a standalone test: tests/restore_retry_test.sh.
+
+Upstream: not submitted.
+
+License: mixed, by file.
+  src/output-shield.c              GPL-3.0-or-later
+  subprojects/wlroots-0.19.x/*     MIT
+SPDX-License-Identifier: GPL-3.0-or-later AND MIT
+Copyright 2026 Minison434 (changes only).
+
+--- a/src/output-shield.c
++++ b/src/output-shield.c
+@@ -206,12 +206,15 @@
+ {
+   PhocOutputShield *self = PHOC_OUTPUT_SHIELD (object);
+ 
++  /* Dispose of a running animation first: skipping it emits "done", which
++   * calls on_animation_done() -> stop_render(), and that needs color_rect. */
++  g_clear_object (&self->animation);
++
+   set_output (self, NULL);
+   stop_render (self);
+ 
+   g_clear_object (&self->color_rect);
+   g_clear_object (&self->easer);
+-  g_clear_object (&self->animation);
+   g_clear_object (&self->spinner);
+ 
+   G_OBJECT_CLASS (phoc_output_shield_parent_class)->finalize (object);
+--- a/subprojects/wlroots-0.19.x/include/backend/drm/drm.h
++++ b/subprojects/wlroots-0.19.x/include/backend/drm/drm.h
+@@ -4,6 +4,7 @@
+ #include <stdbool.h>
+ #include <stddef.h>
+ #include <stdint.h>
++#include <time.h>
+ #include <wayland-server-core.h>
+ #include <wayland-util.h>
+ #include <wlr/backend/drm.h>
+@@ -125,6 +126,12 @@
+ 	struct wlr_drm_format_set mgpu_formats;
+ 
+ 	bool supports_tearing_page_flips;
++
++	/* Session resume: retry of output restore while DRM master is not yet granted */
++	struct wl_event_source *restore_timer;
++	int restore_attempts;
++	struct timespec restore_start;
++	int last_commit_errno;
+ };
+ 
+ struct wlr_drm_mode {
+@@ -216,6 +223,9 @@
+ 
+ 	/* Set while restoring the output after a session resume */
+ 	bool restore_planes;
++
++	/* Output restore is still being retried after session resume */
++	bool restore_pending;
+ };
+ 
+ struct wlr_drm_backend *get_drm_backend_from_backend(
+@@ -226,6 +236,7 @@
+ void scan_drm_connectors(struct wlr_drm_backend *state,
+ 	struct wlr_device_hotplug_event *event);
+ void restore_drm_connectors(struct wlr_drm_backend *drm);
++void cancel_drm_restore(struct wlr_drm_backend *drm);
+ void scan_drm_leases(struct wlr_drm_backend *drm);
+ bool commit_drm_device(struct wlr_drm_backend *drm,
+ 	const struct wlr_backend_output_state *states, size_t states_len, bool test_only);
+--- a/subprojects/wlroots-0.19.x/backend/drm/atomic.c
++++ b/subprojects/wlroots-0.19.x/backend/drm/atomic.c
+@@ -71,6 +71,7 @@
+ 
+ 	int ret = drmModeAtomicCommit(drm->fd, atom->req, flags, page_flip);
+ 	if (ret != 0) {
++		drm->last_commit_errno = -ret;
+ 		enum wlr_log_importance log_level = WLR_ERROR;
+ 		if (flags & DRM_MODE_ATOMIC_TEST_ONLY) {
+ 			log_level = WLR_DEBUG;
+--- a/subprojects/wlroots-0.19.x/backend/drm/drm.c
++++ b/subprojects/wlroots-0.19.x/backend/drm/drm.c
+@@ -1,6 +1,7 @@
+ #include <assert.h>
+ #include <drm_fourcc.h>
+ #include <drm_mode.h>
++#include <errno.h>
+ #include <fcntl.h>
+ #include <inttypes.h>
+ #include <stdint.h>
+@@ -983,6 +984,9 @@
+ static bool drm_connector_commit(struct wlr_output *output,
+ 		const struct wlr_output_state *state) {
+ 	struct wlr_drm_connector *conn = get_drm_connector_from_output(output);
++	if (conn->restore_pending) {
++		return false;
++	}
+ 	return drm_connector_commit_state(conn, state, false);
+ }
+ 
+@@ -1858,47 +1862,147 @@
+ 	}
+ }
+ 
+-void restore_drm_connectors(struct wlr_drm_backend *drm) {
+-	bool failed = false;
++/* restore-begin */
++#define RESTORE_TIMEOUT_MS 3000
++#define RESTORE_RETRY_MS 15
++
++static int handle_restore_timer(void *data);
++
++static int64_t restore_elapsed_ms(struct wlr_drm_backend *drm) {
++	struct timespec now;
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	return (int64_t)(now.tv_sec - drm->restore_start.tv_sec) * 1000 +
++		(now.tv_nsec - drm->restore_start.tv_nsec) / 1000000;
++}
++
++static bool restore_connector(struct wlr_drm_connector *conn) {
++	struct wlr_output *output = &conn->output;
++	bool enabled = output->enabled;
++
++	output->frame_pending = false;
++
++	struct wlr_output_state state;
++	wlr_output_state_init(&state);
++	wlr_output_state_set_enabled(&state, enabled);
++	state.allow_reconfiguration = true;
++
++	conn->restore_planes = true;
++	conn->backend->last_commit_errno = 0;
++	bool ok = drm_connector_commit_state(conn, &state, false);
++	conn->restore_planes = false;
++
++	wlr_output_state_finish(&state);
++	return ok;
++}
+ 
++static void restore_attempt(struct wlr_drm_backend *drm) {
++	drm->restore_attempts++;
++
++	bool failed = false;
+ 	struct wlr_drm_connector *conn;
+ 	wl_list_for_each(conn, &drm->connectors, link) {
++		if (!conn->restore_pending) {
++			continue;
++		}
+ 		if (conn->status != DRM_MODE_CONNECTED || conn->lease != NULL) {
++			conn->restore_pending = false;
+ 			continue;
+ 		}
+ 
+-		struct wlr_output *output = &conn->output;
+-		bool enabled = output->enabled;
+-
+-		output->frame_pending = false;
+-
+-		struct wlr_output_state state;
+-		wlr_output_state_init(&state);
+-		wlr_output_state_set_enabled(&state, enabled);
+-		state.allow_reconfiguration = true;
+-
+-		conn->restore_planes = true;
+-		bool ok = drm_connector_commit_state(conn, &state, false);
+-		conn->restore_planes = false;
+-
+-		wlr_output_state_finish(&state);
++		bool enabled = conn->output.enabled;
++		if (restore_connector(conn)) {
++			conn->restore_pending = false;
++			conn->output.frame_pending = enabled;
++			wlr_drm_conn_log(conn, WLR_INFO,
++				"Restored output after session resume: attempt %d, %d ms",
++				drm->restore_attempts, (int)restore_elapsed_ms(drm));
++			continue;
++		}
+ 
+-		if (ok) {
+-			output->frame_pending = enabled;
++		int err = drm->last_commit_errno;
++		int64_t elapsed = restore_elapsed_ms(drm);
++		if ((err == EACCES || err == EPERM) && elapsed < RESTORE_TIMEOUT_MS) {
++			// logind has not granted DRM master yet, retry from the timer
++			conn->output.frame_pending = true;
+ 			continue;
+ 		}
+ 
++		conn->restore_pending = false;
+ 		wlr_drm_conn_log(conn, WLR_ERROR,
+-			"Failed to restore output after session resume, recreating it");
+-		wlr_output_destroy(output);
++			"Failed to restore output after session resume (%d attempts, %d ms), recreating it",
++			drm->restore_attempts, (int)elapsed);
++		wlr_output_destroy(&conn->output);
+ 		failed = true;
+ 	}
+ 
+ 	if (failed) {
+ 		scan_drm_connectors(drm, NULL);
+ 	}
++
++	bool pending = false;
++	wl_list_for_each(conn, &drm->connectors, link) {
++		if (conn->restore_pending) {
++			pending = true;
++			break;
++		}
++	}
++
++	if (!pending) {
++		cancel_drm_restore(drm);
++		return;
++	}
++
++	if (drm->restore_timer == NULL) {
++		drm->restore_timer = wl_event_loop_add_timer(drm->session->event_loop,
++			handle_restore_timer, drm);
++		if (drm->restore_timer == NULL) {
++			wlr_log(WLR_ERROR, "Failed to create output restore timer");
++			cancel_drm_restore(drm);
++			return;
++		}
++	}
++	wl_event_source_timer_update(drm->restore_timer, RESTORE_RETRY_MS);
++}
++
++static int handle_restore_timer(void *data) {
++	struct wlr_drm_backend *drm = data;
++
++	if (!drm->session->active) {
++		cancel_drm_restore(drm);
++	} else {
++		restore_attempt(drm);
++	}
++	return 0;
+ }
+ 
++void cancel_drm_restore(struct wlr_drm_backend *drm) {
++	if (drm->restore_timer != NULL) {
++		wl_event_source_remove(drm->restore_timer);
++		drm->restore_timer = NULL;
++	}
++
++	struct wlr_drm_connector *conn;
++	wl_list_for_each(conn, &drm->connectors, link) {
++		conn->restore_pending = false;
++	}
++}
++
++void restore_drm_connectors(struct wlr_drm_backend *drm) {
++	cancel_drm_restore(drm);
++	drm->restore_attempts = 0;
++	clock_gettime(CLOCK_MONOTONIC, &drm->restore_start);
++
++	struct wlr_drm_connector *conn;
++	wl_list_for_each(conn, &drm->connectors, link) {
++		if (conn->status == DRM_MODE_CONNECTED && conn->lease == NULL) {
++			conn->restore_pending = true;
++		}
++	}
++
++	restore_attempt(drm);
++}
++/* restore-end */
++
+ void scan_drm_leases(struct wlr_drm_backend *drm) {
+ 	drmModeLesseeListRes *list = drmModeListLessees(drm->fd);
+ 	if (list == NULL) {
+@@ -1936,6 +2040,16 @@
+ 		return false;
+ 	}
+ 
++	if (!test_only) {
++		for (size_t i = 0; i < output_states_len; i++) {
++			struct wlr_drm_connector *conn =
++				get_drm_connector_from_output(output_states[i].output);
++			if (conn->restore_pending) {
++				return false;
++			}
++		}
++	}
++
+ 	struct wlr_drm_connector_state *conn_states = calloc(output_states_len, sizeof(conn_states[0]));
+ 	if (conn_states == NULL) {
+ 		return false;
+@@ -2074,7 +2188,7 @@
+ 	};
+ 	wlr_output_send_present(&conn->output, &present_event);
+ 
+-	if (drm->session->active) {
++	if (drm->session->active && !conn->restore_pending) {
+ 		wlr_output_send_frame(&conn->output);
+ 	}
+ }
+@@ -2095,6 +2209,8 @@
+ }
+ 
+ static void disconnect_drm_connector(struct wlr_drm_connector *conn) {
++	conn->restore_pending = false;
++
+ 	if (conn->status == DRM_MODE_DISCONNECTED) {
+ 		return;
+ 	}
+--- a/subprojects/wlroots-0.19.x/backend/drm/backend.c
++++ b/subprojects/wlroots-0.19.x/backend/drm/backend.c
+@@ -33,6 +33,8 @@
+ 
+ 	struct wlr_drm_backend *drm = get_drm_backend_from_backend(backend);
+ 
++	cancel_drm_restore(drm);
++
+ 	struct wlr_drm_connector *conn, *next;
+ 	wl_list_for_each_safe(conn, next, &drm->connectors, link) {
+ 		conn->crtc = NULL; // leave CRTCs on when shutting down
+@@ -112,6 +114,8 @@
+ 	wlr_log(WLR_INFO, "DRM FD %s", session->active ? "resumed" : "paused");
+ 
+ 	if (!session->active) {
++		cancel_drm_restore(drm);
++
+ 		// Keep the outputs alive. Mark them as pending so that schedule_frame
+ 		// doesn't keep looping while we don't have DRM master.
+ 		struct wlr_drm_connector *conn;

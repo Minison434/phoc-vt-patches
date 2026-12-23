@@ -1,0 +1,185 @@
+Subject: [phoc] layer-shell-effects: do not crash on an already closed layer surface
+
+Problem:
+  After returning from another virtual console phoc died with SIGSEGV and the
+  session dropped to the login screen. The top frame resolved to
+  handle_get_alpha_layer_surface(), src/layer-shell-effects.c:822.
+
+Cause:
+  wlroots destroys the output on a VT switch and the layer surfaces on it are
+  closed. A client (here Phosh) can still request an effect object for a layer
+  surface that is already gone. wlr_layer_surface_v1_from_resource() then
+  returns NULL and was dereferenced.
+
+Change:
+  get_draggable_layer_surface, get_alpha_layer_surface and
+  get_stacked_layer_surface now create an inert object (a valid wl_resource not
+  linked to any layer), so the id the client allocated stays usable.
+  stack_above and stack_below with a closed target now return silently instead
+  of posting a protocol error that would disconnect the client. This second
+  part is preventive: it comes from reading the code, we did not observe it.
+  "Layer surface not yet committed" for live surfaces is unchanged.
+
+Known, not changed (present before this patch):
+  in the draggable branch, the "not yet committed" error path frees the object
+  while its wl_resource still points to it.
+
+Tested:
+  GT-P5110 (OMAP4430), phoc 0.52.rc1 source, armv7, as part of the three patch
+  series. We ran no counted series with this patch alone.
+
+Upstream: not submitted.
+
+License: GPL-3.0-or-later (changes phoc src/ only).
+SPDX-License-Identifier: GPL-3.0-or-later
+Copyright 2026 Minison434 (changes only).
+
+diff --git a/src/layer-shell-effects.c b/src/layer-shell-effects.c
+index ec1dd49..142d19a 100644
+--- a/src/layer-shell-effects.c
++++ b/src/layer-shell-effects.c
+@@ -343,12 +343,9 @@ handle_stacked_layer_surface_stack_above (struct wl_client   *client,
+     return;
+ 
+   wlr_layer_surface = wlr_layer_surface_v1_from_resource (surface_resource);
+-  if (!wlr_layer_surface) {
+-    wl_resource_post_error (resource,
+-                            ZPHOC_LAYER_SHELL_EFFECTS_V1_STACK_ERROR_INVALID_SURFACE,
+-                            "Layer surface not yet committed");
++  /* The target is already gone (e.g. output removed on VT switch) */
++  if (!wlr_layer_surface)
+     return;
+-  }
+ 
+   if (!wlr_layer_surface->data) {
+     wl_resource_post_error (resource,
+@@ -376,12 +373,9 @@ handle_stacked_layer_surface_stack_below (struct wl_client   *client,
+     return;
+ 
+   wlr_layer_surface = wlr_layer_surface_v1_from_resource (surface_resource);
+-  if (!wlr_layer_surface) {
+-    wl_resource_post_error (resource,
+-                            ZPHOC_LAYER_SHELL_EFFECTS_V1_STACK_ERROR_INVALID_SURFACE,
+-                            "Layer surface not yet committed");
++  /* The target is already gone (e.g. output removed on VT switch) */
++  if (!wlr_layer_surface)
+     return;
+-  }
+ 
+   if (!wlr_layer_surface->data) {
+     wl_resource_post_error (resource,
+@@ -751,15 +745,17 @@ handle_get_draggable_layer_surface (struct wl_client   *client,
+ {
+   PhocLayerShellEffects *self;
+   g_autofree PhocDraggableLayerSurface *drag_surface = NULL;
+-  struct wlr_surface *wlr_surface;
++  struct wlr_surface *wlr_surface = NULL;
+   struct wlr_layer_surface_v1 *wlr_layer_surface;
+   int version;
+ 
+   self = phoc_layer_shell_effects_from_resource (layer_shell_effects_resource);
+   g_assert (PHOC_IS_LAYER_SHELL_EFFECTS (self));
+   wlr_layer_surface = wlr_layer_surface_v1_from_resource (layer_surface_resource);
+-  wlr_surface = wlr_layer_surface->surface;
+-  g_assert (wlr_surface);
++  if (wlr_layer_surface) {
++    wlr_surface = wlr_layer_surface->surface;
++    g_assert (wlr_surface);
++  }
+ 
+   drag_surface = g_new0 (PhocDraggableLayerSurface, 1);
+ 
+@@ -781,6 +777,15 @@ handle_get_draggable_layer_surface (struct wl_client   *client,
+                                   drag_surface,
+                                   draggable_layer_surface_handle_resource_destroy);
+ 
++  if (wlr_layer_surface == NULL) {
++    /* Layer surface is already gone (e.g. output removed on VT switch).
++     * Keep an inert object so the id the client created stays valid. */
++    g_debug ("Layer surface gone, inert draggable_layer_surface %p (res %p)",
++             drag_surface, drag_surface->resource);
++    (void) g_steal_pointer (&drag_surface);
++    return;
++  }
++
+   if (!wlr_layer_surface->data) {
+     wl_resource_post_error (layer_shell_effects_resource,
+                             ZPHOC_LAYER_SHELL_EFFECTS_V1_ERROR_BAD_SURFACE,
+@@ -812,17 +817,19 @@ handle_get_alpha_layer_surface (struct wl_client   *client,
+   PhocLayerShellEffects *self;
+   PhocLayerSurface *layer_surface;
+   g_autofree PhocAlphaLayerSurface *alpha_surface = NULL;
+-  struct wlr_surface *wlr_surface;
++  struct wlr_surface *wlr_surface = NULL;
+   struct wlr_layer_surface_v1 *wlr_layer_surface;
+   int version;
+ 
+   self = phoc_layer_shell_effects_from_resource (layer_shell_effects_resource);
+   g_assert (PHOC_IS_LAYER_SHELL_EFFECTS (self));
+   wlr_layer_surface = wlr_layer_surface_v1_from_resource (layer_surface_resource);
+-  wlr_surface = wlr_layer_surface->surface;
+-  g_assert (wlr_surface);
++  if (wlr_layer_surface) {
++    wlr_surface = wlr_layer_surface->surface;
++    g_assert (wlr_surface);
++  }
+ 
+-  if (!wlr_layer_surface->data) {
++  if (wlr_layer_surface && !wlr_layer_surface->data) {
+     wl_resource_post_error (layer_shell_effects_resource,
+                             ZPHOC_LAYER_SHELL_EFFECTS_V1_ERROR_BAD_SURFACE,
+                             "Layer surface not yet committed");
+@@ -849,6 +856,14 @@ handle_get_alpha_layer_surface (struct wl_client   *client,
+                                   alpha_surface,
+                                   alpha_layer_surface_handle_resource_destroy);
+ 
++  if (wlr_layer_surface == NULL) {
++    /* Layer surface is already gone: inert object, not linked to any layer */
++    g_debug ("Layer surface gone, inert alpha_layer_surface %p (res %p)",
++             alpha_surface, alpha_surface->resource);
++    (void) g_steal_pointer (&alpha_surface);
++    return;
++  }
++
+   layer_surface = PHOC_LAYER_SURFACE (wlr_layer_surface->data);
+   g_assert (PHOC_IS_LAYER_SURFACE (layer_surface));
+   alpha_surface->layer_surface = layer_surface;
+@@ -873,17 +888,19 @@ handle_get_stacked_layer_surface (struct wl_client   *client,
+ {
+   PhocLayerShellEffects *self;
+   g_autofree PhocStackedLayerSurface *stacked_surface = NULL;
+-  struct wlr_surface *wlr_surface;
++  struct wlr_surface *wlr_surface = NULL;
+   struct wlr_layer_surface_v1 *wlr_layer_surface;
+   int version;
+ 
+   self = phoc_layer_shell_effects_from_resource (layer_shell_effects_resource);
+   g_assert (PHOC_IS_LAYER_SHELL_EFFECTS (self));
+   wlr_layer_surface = wlr_layer_surface_v1_from_resource (layer_surface_resource);
+-  wlr_surface = wlr_layer_surface->surface;
+-  g_assert (wlr_surface);
++  if (wlr_layer_surface) {
++    wlr_surface = wlr_layer_surface->surface;
++    g_assert (wlr_surface);
++  }
+ 
+-  if (!wlr_layer_surface->data) {
++  if (wlr_layer_surface && !wlr_layer_surface->data) {
+     wl_resource_post_error (layer_shell_effects_resource,
+                             ZPHOC_LAYER_SHELL_EFFECTS_V1_ERROR_BAD_SURFACE,
+                             "Layer surface not yet committed");
+@@ -910,6 +927,14 @@ handle_get_stacked_layer_surface (struct wl_client   *client,
+                                   stacked_surface,
+                                   stacked_layer_surface_handle_resource_destroy);
+ 
++  if (wlr_layer_surface == NULL) {
++    /* Layer surface is already gone: inert object, not linked to any layer */
++    g_debug ("Layer surface gone, inert stacked_layer_surface %p (res %p)",
++             stacked_surface, stacked_surface->resource);
++    (void) g_steal_pointer (&stacked_surface);
++    return;
++  }
++
+   g_assert (PHOC_IS_LAYER_SURFACE (wlr_layer_surface->data));
+ 
+   stacked_surface->layer_surface = PHOC_LAYER_SURFACE (wlr_layer_surface->data);

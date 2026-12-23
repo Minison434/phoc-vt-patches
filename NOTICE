@@ -1,0 +1,13 @@
+phoc-vt-patches
+Copyright 2026 Minison434. Made with Claude, an AI model by Anthropic.
+Not affiliated with or endorsed by Anthropic.
+
+The copyright line above covers our changes to phoc and wlroots, our test and
+our documentation. Third-party code keeps the copyright of its authors, see
+THIRD-PARTY.md.
+
+Contains patches against phoc (Phosh project) and wlroots. Not affiliated with
+or endorsed by the Phosh, wlroots or postmarketOS projects, Purism, Samsung or
+Texas Instruments.
+
+SPDX-License-Identifier: Apache-2.0 (this file)

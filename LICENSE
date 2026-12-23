@@ -1,0 +1,21 @@
+This repository contains parts under different licenses. Full texts are in
+LICENSES/.
+
+Path                                            License
+----------------------------------------------  --------------------------------
+patches/, hunks for phoc src/                   GPL-3.0-or-later
+patches/, hunks for subprojects/wlroots-0.19.x/ MIT
+tests/                                          Apache-2.0
+docs/                                           Apache-2.0
+README.md, README.ru.md, THIRD-PARTY.md,
+NOTICE, LICENSE                                 Apache-2.0
+
+Per patch:
+  0001  GPL-3.0-or-later
+  0002  mixed by file: GPL-3.0-or-later (src/output.c), MIT (wlroots)
+  0003  mixed by file: GPL-3.0-or-later (src/output-shield.c), MIT (wlroots)
+
+The context lines inside the patches are phoc and wlroots code and keep the
+copyright of their authors, see THIRD-PARTY.md.
+
+SPDX-License-Identifier: Apache-2.0 (this file)
